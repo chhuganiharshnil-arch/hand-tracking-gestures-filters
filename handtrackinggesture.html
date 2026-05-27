@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand Tracking Filters</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0f172a; /* Tailwind slate-900 */
+            color: #f8fafc; /* Tailwind slate-50 */
+            margin: 0;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            padding: 1rem; /* Added padding for mobile breathing room */
+            box-sizing: border-box;
+        }
+
+        #video-container {
+            position: relative;
+            width: 100%;
+            height: 85vh; /* Replaced fixed aspect-ratio for full mobile support */
+            max-width: 1280px;
+            background: #1e293b; /* Tailwind slate-800 */
+            border-radius: 1rem;
+            overflow: hidden;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+        }
+
+        /* The hidden video element feeds the pipeline */
+        #webcam {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1); /* Mirror */
+            visibility: hidden; 
+        }
+
+        /* The canvas where we draw the final filtered output */
+        #output-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover; /* Ensures video fills screen perfectly on phones */
+            /* Do not mirror the canvas via CSS if we handle it in JS, but we will mirror the input context */
+        }
+
+        .overlay-ui {
+            position: absolute;
+            top: 1.5rem;
+            left: 1.5rem;
+            background: rgba(15, 23, 42, 0.7);
+            backdrop-filter: blur(8px);
+            padding: 1rem 1.5rem;
+            border-radius: 0.75rem;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            pointer-events: none;
+            z-index: 10;
+        }
+
+        .loader {
+            border: 4px solid rgba(255,255,255,0.1);
+            border-top: 4px solid #38bdf8;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <div id="loading" class="absolute inset-0 z-50 flex flex-col items-center justify-center bg-slate-900/90 backdrop-blur-sm">
+        <div class="loader mb-4"></div>
+        <h2 class="text-xl font-semibold tracking-wide">Initializing MediaPipe AI...</h2>
+        <p class="text-slate-400 mt-2 text-sm max-w-md text-center">Loading Hand & Face detection models. This runs entirely in your browser.</p>
+        <button id="enableWebcamBtn" class="mt-8 px-6 py-3 bg-sky-500 hover:bg-sky-400 text-white rounded-lg font-semibold transition-colors hidden shadow-lg shadow-sky-500/20">
+            Enable Camera
+        </button>
+    </div>
+
+    <div id="video-container" class="opacity-0 transition-opacity duration-1000">
+        <video id="webcam" autoplay playsinline></video>
+        <!-- Canvas for rendering the filtered video and graphics -->
+        <canvas id="output-canvas"></canvas>
+        
+        <div class="overlay-ui flex flex-col gap-1 shadow-lg">
+            <div class="text-xs font-semibold text-slate-400 uppercase tracking-widest">Active Gesture</div>
+            <div id="gestureLabel" class="text-2xl font-bold text-sky-400">WAITING...</div>
+            <div id="fpsCounter" class="text-xs text-slate-500 mt-2">FPS: --</div>
+        </div>
+
+        <div class="absolute bottom-4 left-4 right-4 flex justify-center pointer-events-none">
+            <div class="bg-black/60 backdrop-blur-md px-6 py-3 rounded-2xl border border-white/10 text-sm text-slate-300 text-center shadow-xl">
+                Try: Peace ✌️, Rock 🤘, Thumbs Up 👍, Open Hand ✋<br>
+                <span class="text-sky-400 font-semibold text-xs uppercase tracking-wider mt-1 block">Combos: Double Pinky, Double Peace, Double Index (Glitch)</span>
+            </div>
+        </div>
+    </div>
+
+    <script type="module">
+        // Suppress harmless MediaPipe C++ info logs that appear as errors
+        const suppressLogs = (args) => {
+            const str = args.map(a => {
+                try { return typeof a === 'object' ? JSON.stringify(a) : String(a); }
+                catch(e) { return String(a); }
+            }).join(' ');
+            return str.includes('TensorFlow Lite XNNPACK delegate') || str.includes('INFO: Created');
+        };
+
+        const originalConsoleError = console.error;
+        console.error = function(...args) {
+            if (suppressLogs(args)) return;
+            originalConsoleError.apply(console, args);
+        };
+
+        const originalConsoleWarn = console.warn;
+        console.warn = function(...args) {
+            if (suppressLogs(args)) return;
+            originalConsoleWarn.apply(console, args);
+        };
+
+        const originalConsoleLog = console.log;
+        console.log = function(...args) {
+            if (suppressLogs(args)) return;
+            originalConsoleLog.apply(console, args);
+        };
+
+        import {
+            HandLandmarker,
+            FaceLandmarker,
+            FilesetResolver
+        } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('output-canvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true }); // optimize for getImageData
+        const gestureLabel = document.getElementById('gestureLabel');
+        const enableWebcamBtn = document.getElementById('enableWebcamBtn');
+        const loadingDiv = document.getElementById('loading');
+        const videoContainer = document.getElementById('video-container');
+        const fpsCounter = document.getElementById('fpsCounter');
+
+        let handLandmarker;
+        let faceLandmarker;
+        let webcamRunning = false;
+        let lastVideoTime = -1;
+        let frameIdx = 0;
+        let lastFrameTime = performance.now();
+
+        // Gesture state
+        let currentGesture = "NO_HAND";
+        let fingertipPoints = [];
+        let faceDetections = [];
+
+        // Offscreen canvas for filter processing
+        const offscreenCanvas = document.createElement('canvas');
+        const offCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
+
+        async function initializeMediaPipe() {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+            );
+
+            // Load Hand Landmarker
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
+                    delegate: "GPU" // Prefer GPU for performance
+                },
+                runningMode: "VIDEO",
+                numHands: 2,
+                minHandDetectionConfidence: 0.4, // Lowered to maintain tracking in low light
+                minHandPresenceConfidence: 0.4,
+                minTrackingConfidence: 0.4
+            });
+
+            // Load Face Landmarker
+            faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+                    delegate: "GPU"
+                },
+                outputFaceBlendshapes: false,
+                runningMode: "VIDEO",
+                numFaces: 1,
+                minFaceDetectionConfidence: 0.4, // Lowered for low light
+                minFacePresenceConfidence: 0.4,
+                minTrackingConfidence: 0.4
+            });
+
+            // Show enable camera button once models are ready
+            document.querySelector('.loader').style.display = 'none';
+            document.querySelector('#loading h2').innerText = "AI Models Loaded";
+            enableWebcamBtn.classList.remove('hidden');
+        }
+
+        enableWebcamBtn.addEventListener('click', async () => {
+            if (!handLandmarker || !faceLandmarker) return;
+
+            const constraints = {
+                video: { 
+                    width: 1280, 
+                    height: 720, 
+                    facingMode: "user",
+                    // Permitting lower frame rates allows the camera sensor to stay open longer per frame,
+                    // significantly increasing hardware-level light gathering in dark rooms.
+                    frameRate: { ideal: 30, min: 15 } 
+                }
+            };
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = stream;
+                video.play(); // Explicitly call play to prevent browser autoplay blocks
+                video.addEventListener('loadeddata', predictWebcam);
+                
+                loadingDiv.style.opacity = '0';
+                setTimeout(() => {
+                    loadingDiv.style.display = 'none';
+                    videoContainer.style.opacity = '1';
+                }, 500);
+
+                webcamRunning = true;
+            } catch (err) {
+                console.error("Error accessing webcam:", err);
+                alert("Could not access webcam. Please ensure permissions are granted.");
+            }
+        });
+
+        function isFingerUp(landmarks, tipIdx, pipIdx) {
+            // Note: In MediaPipe, y decreases as you go UP the screen.
+            // So tip.y < pip.y means the finger is pointing UP.
+            return landmarks[tipIdx].y < landmarks[pipIdx].y;
+        }
+
+        function isThumbUp(landmarks, handedness) {
+            // Thumb extension is horizontal. X increases to the right.
+            // Because the video is mirrored horizontally later, we have to consider 
+            // the raw landmarks which are based on the unmirrored image.
+            const isRight = handedness === "Right";
+            if (isRight) {
+                return landmarks[4].x < landmarks[3].x;
+            } else {
+                return landmarks[4].x > landmarks[3].x;
+            }
+        }
+
+        function classifyGesture(landmarks, handedness) {
+            const thumb = isThumbUp(landmarks, handedness);
+            const index = isFingerUp(landmarks, 8, 6);
+            const middle = isFingerUp(landmarks, 12, 10);
+            const ring = isFingerUp(landmarks, 16, 14);
+            const pinky = isFingerUp(landmarks, 20, 18);
+
+            if (!thumb && !index && !middle && !ring && !pinky) return "FIST";
+            if (index && middle && !ring && !pinky) return "PEACE";
+            if (index && !middle && !ring && !pinky) return "INDEX";
+            if (pinky && !thumb && !index && !middle && !ring) return "PINKY";
+            if (thumb && !index && !middle && !ring && !pinky) return "THUMBS_UP";
+            if (index && !middle && !ring && pinky) return "ROCK";
+            if (thumb && index && middle && ring && pinky) return "OPEN_HAND";
+            return "UNKNOWN";
+        }
+
+        function classifyTwoHandCombo(gestures) {
+            if (gestures.length < 2) return "";
+            const sortedG = [...gestures].sort();
+            
+            if (sortedG[0] === "FIST" && sortedG[1] === "FIST") return "DOUBLE_FIST";
+            if (sortedG[0] === "OPEN_HAND" && sortedG[1] === "OPEN_HAND") return "DOUBLE_OPEN";
+            if (sortedG[0] === "PEACE" && sortedG[1] === "PEACE") return "DOUBLE_PEACE";
+            if (sortedG[0] === "PINKY" && sortedG[1] === "PINKY") return "DOUBLE_PINKY";
+            if (sortedG[0] === "INDEX" && sortedG[1] === "INDEX") return "DOUBLE_INDEX";
+            
+            // "INDEX" and "THUMBS_UP"
+            if (sortedG.includes("INDEX") && sortedG.includes("THUMBS_UP")) return "POINT_APPROVE";
+            
+            return "";
+        }
+
+        function applyFilter(imageData, gesture, anchorX, anchorY, frameIdx) {
+            const data = imageData.data;
+            const w = imageData.width;
+            const h = imageData.height;
+
+            if (gesture === "FIST") {
+                // Bayer Dithering (Grayscale)
+                const bayer4 = [
+                    [0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]
+                ];
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const i = (y * w + x) * 4;
+                        const gray = 0.299 * data[i] + 0.587 * data[i+1] + 0.114 * data[i+2];
+                        const threshold = (bayer4[y % 4][x % 4] + 0.5) * (255.0 / 16.0);
+                        const val = gray > threshold ? 255 : 0;
+                        data[i] = data[i+1] = data[i+2] = val;
+                    }
+                }
+            } 
+            else if (gesture === "PEACE") {
+                // VHS chromatic aberration + scanlines
+                const shift = 8;
+                const newPixels = new Uint8ClampedArray(data);
+                for (let y = 0; y < h; y++) {
+                    // Jitter every few rows
+                    let rowShift = (y % 6 === 0) ? Math.floor(4 * Math.sin(y * 0.08)) : 0;
+                    
+                    for (let x = 0; x < w; x++) {
+                        const i = (y * w + x) * 4;
+                        // Jitter target index
+                        let tx = Math.min(Math.max(x + rowShift, 0), w - 1);
+                        const ti = (y * w + tx) * 4;
+
+                        // Red shift
+                        let rx = Math.max(0, x - shift);
+                        const ri = (y * w + rx) * 4;
+                        
+                        // Blue shift
+                        let bx = Math.min(w - 1, x + shift);
+                        const bi = (y * w + bx) * 4;
+
+                        // Apply chromatic shift
+                        data[i] = newPixels[ri];     // R
+                        data[i+1] = newPixels[ti+1]; // G (center/jittered)
+                        data[i+2] = newPixels[bi+2]; // B
+                        
+                        // Scanlines
+                        if (y % 2 === 0) {
+                            data[i] *= 0.78; data[i+1] *= 0.78; data[i+2] *= 0.78;
+                        }
+                    }
+                }
+            }
+            else if (gesture === "THUMBS_UP") {
+                // Teal-orange cinematic grade
+                for (let i = 0; i < data.length; i += 4) {
+                    let r = data[i]; let g = data[i+1]; let b = data[i+2];
+                    
+                    b *= 1.05; g *= 1.02; r *= 1.12;
+                    b += 8; r += 12;
+
+                    data[i] = Math.min(255, r);
+                    data[i+1] = Math.min(255, g);
+                    data[i+2] = Math.min(255, b);
+                }
+            }
+            else if (gesture === "INDEX") {
+                // Spotlight around fingertip
+                const maxRadius = Math.max(60, Math.min(w, h) / 5);
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const i = (y * w + x) * 4;
+                        const dist = Math.sqrt((x - anchorX)**2 + (y - anchorY)**2);
+                        
+                        // Create a soft spotlight falloff
+                        let factor = 1.0;
+                        if (dist > maxRadius) {
+                            factor = Math.max(0.3, 1.0 - ((dist - maxRadius) / 150));
+                        }
+                        
+                        data[i] *= factor;
+                        data[i+1] *= factor;
+                        data[i+2] *= factor;
+                    }
+                }
+            }
+            else if (gesture === "POINT_APPROVE") {
+                 // Punchy contrast + vignette
+                 const cx = w / 2; const cy = h / 2;
+                 const maxDist = Math.sqrt(cx*cx + cy*cy);
+
+                 let i = 0;
+                 for (let y = 0; y < h; y++) {
+                     for (let x = 0; x < w; x++) {
+                         // Contrast (alpha 1.25, beta 8)
+                         data[i] = Math.min(255, data[i] * 1.25 + 8);
+                         data[i+1] = Math.min(255, data[i+1] * 1.25 + 8);
+                         data[i+2] = Math.min(255, data[i+2] * 1.25 + 8);
+     
+                         // Vignette
+                         const dist = Math.sqrt((x - cx)**2 + (y - cy)**2);
+                         const vignette = 1.0 - Math.min(1, dist / (maxDist * 0.9)) * 0.35;
+     
+                         data[i] *= vignette;
+                         data[i+1] *= vignette;
+                         data[i+2] *= vignette;
+                         
+                         i += 4;
+                     }
+                 }
+            }
+            else if (gesture === "ROCK") {
+                // Reddish cinematic filter
+                for (let i = 0; i < data.length; i += 4) {
+                    data[i] = Math.min(255, data[i] * 1.5 + 40);     // Boost Red channel
+                    data[i+1] = Math.max(0, data[i+1] * 0.7);        // Reduce Green
+                    data[i+2] = Math.max(0, data[i+2] * 0.7);        // Reduce Blue
+                }
+            }
+            else if (gesture === "OPEN_HAND") {
+                // Animated water waves (Spatial remapping)
+                const newPixels = new Uint8ClampedArray(data);
+                const t = frameIdx * 0.12;
+                for (let y = 0; y < h; y++) {
+                    const waveX = Math.floor(10 * Math.sin((y * 0.06) + t));
+                    for (let x = 0; x < w; x++) {
+                        const waveY = Math.floor(10 * Math.sin((x * 0.06) + (t * 1.15)));
+                        
+                        let srcX = Math.min(Math.max(x + waveX, 0), w - 1);
+                        let srcY = Math.min(Math.max(y + waveY, 0), h - 1);
+                        
+                        const srcI = (srcY * w + srcX) * 4;
+                        const dstI = (y * w + x) * 4;
+                        
+                        data[dstI] = newPixels[srcI];
+                        data[dstI+1] = newPixels[srcI+1];
+                        data[dstI+2] = newPixels[srcI+2];
+                    }
+                }
+            }
+            else if (gesture === "DOUBLE_FIST") {
+                // Glitch slices + RGB split
+                const newPixels = new Uint8ClampedArray(data);
+                for (let y = 0; y < h; y++) {
+                    // Shift every alternating chunk of 18 rows
+                    const sliceShift = (y % 18 < 8) ? Math.floor(10 * Math.sin((y * 0.05) + frameIdx * 0.3)) : 0;
+                    for (let x = 0; x < w; x++) {
+                        const i = (y * w + x) * 4;
+                        let tx = Math.min(Math.max(x + sliceShift, 0), w - 1);
+                        let ti = (y * w + tx) * 4;
+
+                        // RGB offset
+                        let rx = Math.max(0, tx - 4);
+                        let bx = Math.min(w - 1, tx + 4);
+                        const ri = (y * w + rx) * 4;
+                        const bi = (y * w + bx) * 4;
+
+                        data[i] = newPixels[ri];     // R
+                        data[i+1] = newPixels[ti+1]; // G
+                        data[i+2] = newPixels[bi+2]; // B
+                    }
+                }
+            }
+            else if (gesture === "DOUBLE_INDEX") {
+                // Heavy Cyberpunk Glitch matching the reference image
+                const newPixels = new Uint8ClampedArray(data);
+                const t = frameIdx * 0.4;
+                for (let y = 0; y < h; y++) {
+                    // Create harsh horizontal glitch displacement bands
+                    let shiftMag = 0;
+                    const bandPos = (y + Math.floor(t * 60)) % h;
+                    if (bandPos > 100 && bandPos < 125) shiftMag = 35;
+                    else if (bandPos > 300 && bandPos < 340) shiftMag = -25;
+                    else if (bandPos > 500 && bandPos < 515) shiftMag = 45;
+                    
+                    // High frequency random micro-jitter for added realism
+                    if (Math.random() > 0.98) shiftMag += (Math.random() - 0.5) * 30;
+
+                    for (let x = 0; x < w; x++) {
+                        const i = (y * w + x) * 4;
+
+                        // Aggressive Chromatic Aberration (RGB Split)
+                        let rShift = shiftMag + 16; // Red channel shifts far right
+                        let bShift = shiftMag - 16; // Blue/Cyan channel shifts far left
+
+                        let tx_r = Math.min(Math.max(x + rShift, 0), w - 1);
+                        let tx_g = Math.min(Math.max(x + shiftMag, 0), w - 1);
+                        let tx_b = Math.min(Math.max(x + bShift, 0), w - 1);
+
+                        const i_r = (y * w + tx_r) * 4;
+                        const i_g = (y * w + tx_g) * 4;
+                        const i_b = (y * w + tx_b) * 4;
+
+                        // Add faint CRT scanlines
+                        let scanline = (y % 2 === 0) ? 0.85 : 1.0;
+
+                        // Apply pixels (boosting R and B slightly to make the neon colors pop)
+                        data[i] = Math.min(255, newPixels[i_r] * 1.2) * scanline;       // R 
+                        data[i+1] = newPixels[i_g+1] * scanline;                        // G
+                        data[i+2] = Math.min(255, newPixels[i_b+2] * 1.2) * scanline;   // B
+                    }
+                }
+            }
+
+            // Note: Canvas pixel manipulation in JS is slow for complex filters 
+            // like Gaussian Blur, Edge Detection (ROCK), or spatial remapping (OPEN_HAND/Waves).
+            // For a production app, these should be done using WebGL shaders. 
+            // We implement the pixel-math feasible ones here.
+
+            return imageData;
+        }
+
+        function drawFaceMeshOverlay(ctx, faceResult, w, h) {
+            if (!faceResult.faceLandmarks || faceResult.faceLandmarks.length === 0) {
+                ctx.save();
+                ctx.scale(-1, 1);
+                ctx.translate(-w, 0);
+                ctx.fillStyle = "white";
+                ctx.font = "20px Inter";
+                ctx.fillText("Face Mode: no face detected", 30, 80);
+                ctx.restore();
+                return;
+            }
+
+            // Draw the Face Mesh points
+            ctx.fillStyle = "rgb(0, 255, 120)"; // Cyberpunk green/cyan dots for facemesh
+            for (const landmarks of faceResult.faceLandmarks) {
+                for (const pt of landmarks) {
+                    // MediaPipe gives normalized coords.
+                    // We draw unmirrored coords because the context is scaled(-1, 1) and translated
+                    ctx.beginPath();
+                    ctx.arc(pt.x * w, pt.y * h, 1.5, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
+            }
+
+            // Draw Panel (unmirrored coordinates)
+            ctx.save();
+            ctx.scale(-1, 1);
+            ctx.translate(-w, 0);
+            
+            const panelW = 350;
+            const panelH = 60;
+            const pDrawX = w - panelW - 24; 
+            const pDrawY = h - panelH - 24;
+
+            ctx.fillStyle = "rgb(20, 20, 20)";
+            ctx.fillRect(pDrawX, pDrawY, panelW, panelH);
+            ctx.strokeStyle = "rgb(0, 255, 120)";
+            ctx.lineWidth = 2;
+            ctx.strokeRect(pDrawX, pDrawY, panelW, panelH);
+
+            ctx.fillStyle = "white";
+            ctx.font = "16px Inter";
+            ctx.fillText("FACE MODE (FACEMESH ACTIVE)", pDrawX + 12, pDrawY + 36);
+            ctx.restore();
+        }
+
+        async function predictWebcam() {
+            // Fix: Only set canvas dimensions if they changed. 
+            // Setting canvas.width clears the canvas context and causes massive flickering.
+            if (canvas.width !== video.videoWidth) {
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                offscreenCanvas.width = video.videoWidth;
+                offscreenCanvas.height = video.videoHeight;
+            }
+            
+            let startTimeMs = performance.now();
+
+            if (lastVideoTime !== video.currentTime) {
+                lastVideoTime = video.currentTime;
+                frameIdx++;
+
+                // 1. Process Hands
+                const handResults = handLandmarker.detectForVideo(video, startTimeMs);
+                currentGesture = "NO_HAND";
+                fingertipPoints = [];
+
+                if (handResults.landmarks && handResults.landmarks.length > 0) {
+                    let perHandGestures = [];
+                    for (let i = 0; i < handResults.landmarks.length; i++) {
+                        const landmarks = handResults.landmarks[i];
+                        // Fix: Added optional chaining in case MediaPipe hasn't fully registered handedness yet
+                        const handedness = handResults.handednesses[i]?.[0]?.categoryName || "Right"; 
+                        
+                        perHandGestures.push(classifyGesture(landmarks, handedness));
+                        
+                        const indexTip = landmarks[8];
+                        fingertipPoints.push({
+                            x: indexTip.x * canvas.width,
+                            y: indexTip.y * canvas.height
+                        });
+                    }
+
+                    const combo = classifyTwoHandCombo(perHandGestures);
+                    currentGesture = combo ? combo : perHandGestures[0];
+                }
+
+                // Update UI
+                gestureLabel.innerText = currentGesture.replace("_", " ");
+
+                // 2. Process Filters
+                // First draw current video frame to offscreen canvas
+                offCtx.drawImage(video, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+                
+                // Only apply pixel-manipulation filters if active
+                const needsPixelFilter = ["FIST", "PEACE", "THUMBS_UP", "INDEX", "POINT_APPROVE", "ROCK", "OPEN_HAND", "DOUBLE_FIST", "DOUBLE_INDEX"].includes(currentGesture);
+                
+                if (needsPixelFilter) {
+                    let imageData = offCtx.getImageData(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+                    let anchor = fingertipPoints.length > 0 ? fingertipPoints[0] : {x: canvas.width/2, y: canvas.height/2};
+                    
+                    imageData = applyFilter(imageData, currentGesture, anchor.x, anchor.y, frameIdx);
+                    offCtx.putImageData(imageData, 0, 0);
+                }
+
+                // 3. Draw to Main Canvas (with Mirroring)
+                ctx.save();
+                // Flip horizontally context so the webcam feels like a mirror
+                ctx.translate(canvas.width, 0);
+                ctx.scale(-1, 1);
+                
+                // Draw the filtered (or unfiltered) image
+                ctx.drawImage(offscreenCanvas, 0, 0);
+
+                // Apply blending filters (WebGL/CSS equivalents done via Context2D)
+                if (currentGesture === "DOUBLE_OPEN") {
+                    // Dreamy aesthetic: Soft glow bloom + ethereal wash
+                    ctx.save();
+                    ctx.filter = "blur(12px) contrast(1.1) brightness(1.1)";
+                    ctx.globalAlpha = 0.6;
+                    ctx.globalCompositeOperation = "screen";
+                    ctx.drawImage(offscreenCanvas, 0, 0);
+                    ctx.restore();
+                } else if (currentGesture === "DOUBLE_PEACE") {
+                    // Pinkish Barbie type filter
+                    ctx.fillStyle = "rgba(255, 50, 180, 0.35)"; // Hot Barbie Pink
+                    ctx.globalCompositeOperation = "color";
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    
+                    ctx.globalCompositeOperation = "screen";
+                    ctx.fillStyle = "rgba(255, 100, 200, 0.15)";
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    
+                    ctx.globalCompositeOperation = "source-over";
+                }
+
+                // 4. Draw Face Detection Overlay
+                if (currentGesture === "DOUBLE_PINKY") {
+                    const faceResults = faceLandmarker.detectForVideo(video, startTimeMs);
+                    drawFaceMeshOverlay(ctx, faceResults, canvas.width, canvas.height);
+                }
+
+                // 5. Draw Fingertip markers
+                // Note: coordinates from MediaPipe are unmirrored. Since context is mirrored,
+                // drawing at unmirrored 'x' will naturally appear mirrored properly.
+                for (let pt of fingertipPoints) {
+                    ctx.beginPath();
+                    ctx.arc(pt.x, pt.y, 14, 0, 2 * Math.PI);
+                    ctx.fillStyle = "white";
+                    ctx.fill();
+                }
+
+                ctx.restore();
+
+                // Calculate FPS
+                const now = performance.now();
+                const fps = Math.round(1000 / (now - lastFrameTime));
+                lastFrameTime = now;
+                if (frameIdx % 10 === 0) fpsCounter.innerText = `FPS: ${fps}`;
+            }
+
+            // Loop
+            if (webcamRunning) {
+                window.requestAnimationFrame(predictWebcam);
+            }
+        }
+
+        initializeMediaPipe();
+
+    </script>
+</body>
+</html>
